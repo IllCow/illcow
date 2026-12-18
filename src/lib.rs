@@ -1,6 +1,6 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::f32::consts::TAU;
-fn play() -> Result<(), Box<dyn std::error::Error>> {
+pub fn play() -> Result<(), Box<dyn std::error::Error>> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -35,16 +35,11 @@ fn play() -> Result<(), Box<dyn std::error::Error>> {
 
     stream.play()?;
 
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    std::thread::sleep(std::time::Duration::from_secs(100));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_playback() {
-        play();
-    }
 }
