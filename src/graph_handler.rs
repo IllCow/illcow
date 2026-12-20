@@ -13,6 +13,7 @@ pub(crate) struct Garbage {
 }
 
 // all the data that both the audio thread and the main thread wants to use
+#[derive(Clone, Debug)]
 pub(crate) struct Graph {
 }
 
@@ -36,35 +37,40 @@ pub(crate) struct GraphReceiver {
 }
 
 impl GraphReceiver {
+    // process all commands that are waiting from the main thread
     pub fn update(&mut self) {
         while let Ok(command) = self.cmd_rx.pop() {
             match (command) {
             }
         }
     }
+
+    // hand off an object to the cleaner thread instead of dropping it on the audio thread
     fn destroy(&mut self, garbage: Garbage) {
         let _ = self.gc_tx.push(garbage);
     }
 }
 
-// the trash thread to clean up the audio thread's messes
-pub(crate) struct GraphCleaner {
-    gc_rx: rtrb::Consumer<Garbage>,
+// sets up the shared graph, its main-thread/audio-thread channels, and the cleaner thread
+pub(crate) fn create_graph() -> (GraphController, GraphReceiver, thread::JoinHandle<()>) {
+    let (cmd_tx, cmd_rx) = rtrb::RingBuffer::new(1024);
+    let (gc_tx, gc_rx) = rtrb::RingBuffer::new(1024);
+    let graph = Graph{};
+    (GraphController{graph: graph.clone(), cmd_tx}, GraphReceiver{graph: graph.clone(), cmd_rx, gc_tx}, spawn_cleaner(gc_rx))
 }
 
-impl GraphCleaner {
-    pub fn spawn(mut self) -> thread::JoinHandle<()> {
-        thread::spawn(move || {
-            while !self.gc_rx.is_abandoned() {
-                while let Ok(garbage) = self.gc_rx.pop() {
-                    drop(garbage);
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-
-            while let Ok(garbage) = self.gc_rx.pop() {
+// the trash thread to clean up the audio thread's messes
+fn spawn_cleaner(mut gc_rx: rtrb::Consumer<Garbage>,) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        while !gc_rx.is_abandoned() {
+            while let Ok(garbage) = gc_rx.pop() {
                 drop(garbage);
             }
-        })
-    }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        while let Ok(garbage) = gc_rx.pop() {
+            drop(garbage);
+        }
+    })
 }
