@@ -1,14 +1,4 @@
-//! Engine stress test.
-//!
-//! Builds a deep, effect-heavy graph and then hammers the live control path
-//! (stream churn, slot reuse, stale references, playback-source swaps, command
-//! queue overflow, and repeated stop/start cycles) while audio is playing.
-//!
-//! Usage:
-//!   cargo run --example test_playback -- [seconds_per_cycle] [voices] [nesting_depth]
-//!
-//! Defaults: 6 seconds per cycle, 32 voices, nesting depth 192. The test runs
-//! three start/stop cycles.
+//! Engine stress test. Use `--release` for full defaults.
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -24,13 +14,11 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_RECURSION_DEPTH: usize = 256;
 const CYCLES: usize = 3;
 const DEFAULT_SECONDS_PER_CYCLE: f64 = 6.0;
-// Debug builds can't keep a huge graph real-time, so default lighter there.
-// Pass explicit args or build with --release for the full stress defaults.
+// Lighter defaults so debug builds stay real-time.
 const DEFAULT_VOICES: usize = if cfg!(debug_assertions) { 12 } else { 32 };
 const DEFAULT_NESTING_DEPTH: usize = if cfg!(debug_assertions) { 64 } else { 192 };
-/// Number of live churn streams kept registered at once.
 const CHURN_WINDOW: usize = 64;
-/// Deliberately larger than the engine's 1024-entry command queue.
+// Exceeds the 1024-entry command queue on purpose.
 const BURST_SIZE: usize = 1100;
 
 struct Config {
@@ -181,8 +169,7 @@ fn drive_effect(gain: f32, drive: f32) -> StreamEffect {
 }
 
 fn build_graph(engine: &mut Engine, config: &Config) -> Result<Roots> {
-    // Stacked major-ish intervals across four octaves, so the mix is tonal
-    // rather than a chromatic cluster that sounds like noise.
+    // Tonal intervals across four octaves.
     const SCALE: [f32; 8] = [0.0, 2.0, 4.0, 7.0, 9.0, 12.0, 16.0, 19.0];
     let mut voices = Vec::with_capacity(config.voices);
     let gain = 1.8 / config.voices as f32;
@@ -232,9 +219,7 @@ fn build_graph(engine: &mut Engine, config: &Config) -> Result<Roots> {
     }
     let main = chain;
 
-    // The alternate root mixes in a child that is removed immediately, so
-    // swapping to it exercises stale-handle handling and slot reuse. It has no
-    // extra effects, so swapping between it and `main` is seamless.
+    // Alternate root with a stale child to exercise generation checks.
     let doomed = engine.add_stream(AudioStream::Sine {
         freq: 880.0,
         gain: 0.1,
@@ -267,6 +252,7 @@ fn run_live_stress(
     let mut churn: VecDeque<(RegisteredStream, RegisteredStream)> = VecDeque::new();
     let mut iteration = 0u64;
 
+    // Live churn, source swaps, and the guest stream.
     while cycle_start.elapsed() < Duration::from_secs_f64(config.seconds_per_cycle) {
         iteration += 1;
         stats.live_iterations += 1;
@@ -310,7 +296,6 @@ fn run_live_stress(
             roots.main
         };
 
-        // Swap at control rate so the output stays continuous and audible.
         if last_swap.elapsed() >= SWAP_INTERVAL {
             swap_alternate = !swap_alternate;
             let source = if swap_alternate {
@@ -322,8 +307,7 @@ fn run_live_stress(
             last_swap = Instant::now();
         }
 
-        // Briefly route playback through a churn stream, then back to the main
-        // graph. This exercises swapping to a stream that is later removed.
+        // Brief audible guest stream, later removed.
         if last_guest.elapsed() >= GUEST_INTERVAL {
             retry_set_source(engine, effect, stats)?;
             std::thread::sleep(GUEST_HOLD);
@@ -331,8 +315,6 @@ fn run_live_stress(
             last_guest = Instant::now();
         }
 
-        // Control-rate pacing: still thousands of graph mutations per second
-        // without starving the audio thread.
         std::thread::sleep(Duration::from_millis(1));
 
         if last_report.elapsed() >= Duration::from_secs(1) {

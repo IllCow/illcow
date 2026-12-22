@@ -1,12 +1,4 @@
-//!
-//! # illcow
-//!
-//! A work-in-progress audio engine supporting both discrete audio (`.wav`,
-//! `.mp3`, ...) and continuous, mathematically-defined audio with no built-in
-//! sample rate.
-//!
-//! See the crate-level docs in `docs/` for architecture, API, and real-time
-//! threading notes.
+//! Audio engine for discrete and continuous audio. See `docs/` for details.
 
 mod audio_streams;
 mod engine;

@@ -1,6 +1,4 @@
-//!
-//! Starts and owns the playback backend: the audio thread, the graph controller,
-//! and the cleaner thread.
+//! Playback backend: audio thread, controller, and cleaner.
 
 use std::thread::JoinHandle;
 
@@ -11,11 +9,10 @@ use rtrb::Consumer;
 use crate::audio_streams::{AudioStream, RegisteredStream};
 use crate::graph_handler::{ControlGraph, GraphReceiver, RenderGraph, create_thread_graphs};
 
-/// Maximum accepted graph recursion depth. Guards against absurd allocations
-/// from a misconfigured `PlaybackParameters`.
+// Upper bound on `max_recursion_depth`.
 const MAX_RECURSION_DEPTH: usize = 256;
 
-/// Audio settings shared by the threads after the output device has been opened.
+/// Audio settings from the opened device.
 #[derive(Clone, Debug)]
 pub struct PlaybackConstants {
     pub sample_rate: u32,
@@ -23,21 +20,20 @@ pub struct PlaybackConstants {
     pub sample_format: cpal::SampleFormat,
 }
 
-/// Parameters controlling playback and rendering.
+/// Playback configuration.
 #[derive(Clone, Debug, Default)]
 pub struct PlaybackParameters {
-    /// Maximum nesting depth of compound nodes (`Sum`, `LayeredEffect`, ...).
+    /// Max nesting of compound nodes.
     pub max_recursion_depth: usize,
 }
 
-/// Keeps playback resources alive for as long as the engine is running.
 struct ThreadsHolder {
     audio_thread: Stream,
     cleaner_thread: JoinHandle<()>,
     ret_rx: Consumer<RenderGraph>,
 }
 
-/// The main entry point for starting playback and managing the graph.
+/// Owns playback and the control graph.
 pub struct Engine {
     thread_holder: Option<ThreadsHolder>,
     graph: ControlGraph,
@@ -57,12 +53,10 @@ impl Engine {
         }
     }
 
-    /// Returns `true` while playback is running.
     pub fn is_playing(&self) -> bool {
         self.thread_holder.is_some()
     }
 
-    /// Registers a stream and returns its handle.
     pub fn add_stream(
         &mut self,
         stream: AudioStream,
@@ -70,7 +64,6 @@ impl Engine {
         self.graph.add_stream(stream)
     }
 
-    /// Removes a registered stream, freeing its slot for reuse.
     pub fn remove_stream(
         &mut self,
         stream: RegisteredStream,
@@ -78,7 +71,6 @@ impl Engine {
         self.graph.remove_stream(stream)
     }
 
-    /// Sets the playback source. Returns the previous source, if any.
     pub fn set_playback_source(
         &mut self,
         source: RegisteredStream,
@@ -86,15 +78,13 @@ impl Engine {
         self.graph.set_playback_source(source)
     }
 
-    /// Clears the playback source. Returns the previous source, if any.
     pub fn clear_playback_source(
         &mut self,
     ) -> Result<Option<RegisteredStream>, Box<dyn std::error::Error>> {
         self.graph.clear_playback_source()
     }
 
-    /// Opens the output device, starts the audio thread and cleaner thread, and
-    /// stores their handles.
+    /// Opens the output device and starts playback.
     pub fn start_playback(
         &mut self,
         params: PlaybackParameters,
@@ -112,9 +102,7 @@ impl Engine {
         let audio_thread = match start_audio_thread(receiver) {
             Ok(stream) => stream,
             Err(err) => {
-                // `start_audio_thread` consumed `receiver`; on failure it was
-                // dropped, and `GraphReceiver::drop` returned the render graph
-                // through `ret_rx`. Restore the control graph before returning.
+                // Restore control graph if the audio thread failed to start.
                 if let Ok(returned) = ret_rx.pop() {
                     self.graph.registered_streams = returned.registered_streams;
                     self.graph.slot_generations = returned.slot_generations;
@@ -136,8 +124,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops playback and moves the streams back from the audio thread's render
-    /// graph into the control graph.
+    /// Stops playback and restores streams to the control graph.
     pub fn stop_playback(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let Some(ThreadsHolder {
             audio_thread,
@@ -149,17 +136,14 @@ impl Engine {
         };
 
         if let Err(err) = audio_thread.pause() {
-            // Pause failure is non-fatal; dropping the stream still stops it.
             eprintln!("failed to pause audio stream: {err}");
         }
 
-        // Dropping the stream tears down the audio thread and runs
-        // `GraphReceiver::drop`, which pushes the render graph into `ret_rx`.
+        // Dropping the stream runs GraphReceiver::drop, returning the graph.
         drop(audio_thread);
 
         let returned = ret_rx.pop();
 
-        // Always clean up, even if the graph did not come back.
         drop(cleaner_thread);
         self.graph.clear_controller();
 
@@ -175,8 +159,6 @@ impl Engine {
     }
 }
 
-/// Opens the default output device and starts a cpal stream that updates the
-/// graph every buffer.
 fn start_audio_thread(mut receiver: GraphReceiver) -> Result<Stream, Box<dyn std::error::Error>> {
     let host = cpal::default_host();
     let device = host
@@ -195,8 +177,7 @@ fn start_audio_thread(mut receiver: GraphReceiver) -> Result<Stream, Box<dyn std
         .ok_or("no render graph")?
         .playback_parameters
         .max_recursion_depth;
-    // One extra level so a compound node at the maximum depth still has a scratch
-    // buffer for its (leaf) children.
+    // Extra level so max-depth compound nodes have scratch for children.
     let mut scratch: Vec<Vec<f32>> = vec![vec![0.0; channels]; max_depth.saturating_add(1)];
 
     if let Some(graph) = receiver.graph.as_mut() {

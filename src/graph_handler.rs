@@ -1,20 +1,5 @@
-//!
-//! Manages the render graph and the channels between the main thread, the audio
-//! thread, and the cleaner ("trash") thread.
-//!
-//! Threading model
-//! ---------------
-//! * **Main thread** owns [`ControlGraph`] and a [`GraphController`] (the producer
-//!   half of the command ring buffer).
-//! * **Audio thread** owns [`GraphReceiver`], which holds the actual [`RenderGraph`]
-//!   plus the consumer half of the command ring and the producer half of the
-//!   garbage ring.
-//! * **Cleaner thread** owns the consumer half of the garbage ring and drops
-//!   objects that the audio thread must not drop on its real-time callback.
-//!
-//! When the audio stream is dropped, [`GraphReceiver`]'s `Drop` impl returns the
-//! [`RenderGraph`] to the main thread through the return ring buffer, so streams
-//! survive a stop/start cycle.
+//! Render graph ownership and channels between the main, audio, and cleaner
+//! threads.
 
 use std::thread;
 use std::time::Duration;
@@ -24,7 +9,6 @@ use rtrb::{Consumer, PushError};
 use crate::audio_streams::{AudioStream, RegisteredStream};
 use crate::engine::{PlaybackConstants, PlaybackParameters};
 
-/// Commands the main thread can send to the audio thread.
 pub(crate) enum GraphCommand {
     ClearPlaybackSource,
     SetPlaybackSource {
@@ -41,14 +25,12 @@ pub(crate) enum GraphCommand {
     },
 }
 
-/// An [`AudioStream`] handed to the cleaner thread so its heap allocations
-/// (boxed effects, `Vec`s) are freed off the real-time audio thread.
+/// Stream dropped on the cleaner thread.
 pub(crate) struct Garbage {
     stream: AudioStream,
 }
 
-/// The main thread's view of the graph: slot metadata plus the streams that have
-/// not yet been handed to the audio thread.
+/// Main-thread graph metadata and pending streams.
 #[derive(Default)]
 pub(crate) struct ControlGraph {
     controller: Option<GraphController>,
@@ -67,16 +49,13 @@ impl ControlGraph {
         self.controller = None;
     }
 
-    /// Returns `true` if `stream` refers to a live slot with a matching
-    /// generation. A freed slot is rejected because removal bumps its generation.
+    /// Checks slot bounds and generation.
     pub(crate) fn is_registered(&self, stream: RegisteredStream) -> bool {
         stream.0 < self.registered_streams.len()
             && self.slot_generations.get(stream.0) == Some(&stream.1)
     }
 
-    /// Registers a stream, either storing it locally (not playing) or sending it
-    /// to the audio thread (playing). Metadata is only committed after the
-    /// command is accepted, so a failed send does not corrupt the graph.
+    /// Registers a stream; metadata is committed only if the command is queued.
     pub fn add_stream(
         &mut self,
         stream: AudioStream,
@@ -103,7 +82,6 @@ impl ControlGraph {
                 }
             }
 
-            // Metadata only: the stream itself now lives on the audio thread.
             if let Some(free) = reused {
                 self.free_ids.pop();
                 self.slot_generations[free] = generation;
@@ -123,8 +101,7 @@ impl ControlGraph {
         Ok(registration)
     }
 
-    /// Removes a registered stream. Bumping the generation immediately
-    /// invalidates any outstanding handles to the freed slot.
+    /// Removes a stream and invalidates its handle.
     pub fn remove_stream(
         &mut self,
         stream: RegisteredStream,
@@ -157,7 +134,6 @@ impl ControlGraph {
         Ok(())
     }
 
-    /// Sets the playback source. Returns the previous source, if any.
     pub fn set_playback_source(
         &mut self,
         source: RegisteredStream,
@@ -185,7 +161,6 @@ impl ControlGraph {
         Ok(self.playback_source.replace(source))
     }
 
-    /// Clears the playback source. Returns the previous source, if any.
     pub fn clear_playback_source(
         &mut self,
     ) -> Result<Option<RegisteredStream>, Box<dyn std::error::Error>> {
@@ -204,27 +179,24 @@ impl ControlGraph {
     }
 }
 
-/// The audio thread's copy of the graph, including the running stream state.
+/// Audio-thread graph with running stream state.
 pub(crate) struct RenderGraph {
     pub(crate) registered_streams: Vec<Option<AudioStream>>,
     pub(crate) slot_generations: Vec<u64>,
     pub(crate) playback_source: Option<RegisteredStream>,
     pub(crate) playback_parameters: PlaybackParameters,
     pub(crate) playback_constants: PlaybackConstants,
-    /// Cached `1.0 / sample_rate`, avoiding a divide on every rendered sample.
     pub(crate) inv_sample_rate: f64,
 }
 
 impl RenderGraph {
-    /// Sets playback constants and caches the inverse sample rate.
+    /// Updates constants and caches the inverse sample rate.
     pub fn set_playback_constants(&mut self, constants: PlaybackConstants) {
         self.inv_sample_rate = 1.0 / f64::from(constants.sample_rate);
         self.playback_constants = constants;
     }
 
-    /// Removes and returns the stream for `stream`, validating bounds and
-    /// generation first. Missing or stale references yield `None` (rendered as
-    /// silence) without mutating the slot.
+    /// Takes a stream if the handle is in bounds and generation matches.
     pub fn take_audio_stream(&mut self, stream: &RegisteredStream) -> Option<AudioStream> {
         let id = stream.0;
         if id >= self.registered_streams.len() || self.slot_generations.get(id) != Some(&stream.1) {
@@ -233,7 +205,7 @@ impl RenderGraph {
         self.registered_streams[id].take()
     }
 
-    /// Returns a stream to its slot, but only if the reference is still valid.
+    /// Returns a stream if the handle is still valid.
     pub fn return_audio_stream(&mut self, stream: &RegisteredStream, audio_stream: AudioStream) {
         let id = stream.0;
         if id < self.registered_streams.len() && self.slot_generations.get(id) == Some(&stream.1) {
@@ -242,14 +214,13 @@ impl RenderGraph {
     }
 }
 
-/// The main thread's handle for sending commands to the audio thread.
+/// Main-thread command producer.
 pub(crate) struct GraphController {
     cmd_tx: rtrb::Producer<GraphCommand>,
 }
 
 impl GraphController {
-    /// Sends a command. On a full queue, returns the command unchanged so the
-    /// caller can recover any value it owns (e.g. an `AudioStream`).
+    /// Returns the command back if the queue is full.
     pub fn send_command(&mut self, cmd: GraphCommand) -> Result<(), GraphCommand> {
         match self.cmd_tx.push(cmd) {
             Ok(()) => Ok(()),
@@ -258,8 +229,7 @@ impl GraphController {
     }
 }
 
-/// The audio thread's handle: the render graph plus the receive/send ends of the
-/// command and garbage channels.
+/// Audio-thread graph and channel handles.
 pub(crate) struct GraphReceiver {
     pub(crate) graph: Option<RenderGraph>,
     cmd_rx: rtrb::Consumer<GraphCommand>,
@@ -268,11 +238,7 @@ pub(crate) struct GraphReceiver {
 }
 
 impl GraphReceiver {
-    /// Processes every pending command from the main thread.
-    ///
-    /// This must not allocate on the audio thread in steady state. Adding a new
-    /// slot during playback can still grow the slot vector (a rare control event);
-    /// see `docs/threading.md`.
+    /// Drains pending commands; called once per audio buffer.
     pub fn update(&mut self) {
         let Some(graph) = self.graph.as_mut() else {
             return;
@@ -299,14 +265,12 @@ impl GraphReceiver {
                     graph.slot_generations[id] = generation;
                     graph.registered_streams[id] = Some(stream);
                     if let Some(stream) = slot {
-                        // Hand off to the cleaner thread instead of dropping here.
                         let _ = self.gc_tx.push(Garbage { stream });
                     }
                 }
                 GraphCommand::KillAudioStream { id, generation } => {
                     if id < graph.registered_streams.len() {
                         let stream = graph.registered_streams[id].take();
-                        // Invalidate any outstanding handle to this slot.
                         graph.slot_generations[id] = generation.wrapping_add(1);
                         if let Some(stream) = stream {
                             let _ = self.gc_tx.push(Garbage { stream });
@@ -321,7 +285,6 @@ impl GraphReceiver {
 /// Returns the render graph to the main thread when the audio stream is dropped.
 impl Drop for GraphReceiver {
     fn drop(&mut self) {
-        // Flush any commands queued just before shutdown.
         self.update();
 
         if let Some(graph) = self.graph.take() {
@@ -330,7 +293,6 @@ impl Drop for GraphReceiver {
     }
 }
 
-/// Builds the shared command/garbage/return channels and the cleaner thread.
 pub(crate) fn create_thread_graphs(
     graph: &mut ControlGraph,
     playback_parameters: PlaybackParameters,
@@ -378,9 +340,7 @@ pub(crate) fn create_thread_graphs(
     )
 }
 
-/// The trash thread. Drops garbage (and thus frees heap allocations) off the
-/// audio thread. It exits once the producer side (`gc_tx`, owned by
-/// `GraphReceiver`) is dropped.
+/// Drops garbage off the audio thread.
 fn spawn_cleaner(mut gc_rx: rtrb::Consumer<Garbage>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while !gc_rx.is_abandoned() {
@@ -390,7 +350,6 @@ fn spawn_cleaner(mut gc_rx: rtrb::Consumer<Garbage>) -> thread::JoinHandle<()> {
             thread::sleep(Duration::from_millis(20));
         }
 
-        // Drain whatever was queued right before the producer was dropped.
         while let Ok(Garbage { stream }) = gc_rx.pop() {
             drop(stream);
         }

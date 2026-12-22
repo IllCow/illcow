@@ -1,68 +1,56 @@
-//!
-//! Audio stream node definitions and the recursive rendering logic for
-//! [`RenderGraph`].
-//!
-//! Nodes are value-based and own their own running state (phase, clip sample
-//! counter, etc.). They are moved between the control thread and the audio
-//! thread over a bounded command queue, so no shared-memory synchronization is
-//! needed while rendering.
+//! Audio stream nodes and recursive rendering.
 
 use std::f64::consts::TAU;
 
 use crate::engine::PlaybackConstants;
 use crate::graph_handler::RenderGraph;
 
-/// A handle to a registered stream: `(slot index, generation)`.
-///
-/// The generation makes it possible to detect a stale handle after its slot has
-/// been freed and reused for a different stream.
+/// Handle to a registered stream: `(slot, generation)`.
+/// The generation invalidates stale handles after slot reuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegisteredStream(pub(crate) usize, pub(crate) u64);
 
-/// A single node in the audio graph.
+/// A node in the audio graph.
 pub enum AudioStream {
-    /// Outputs silence (all zero samples).
     Silence,
-    /// A continuous sine wave.
+    /// Continuous sine wave.
     Sine {
         freq: f32,
         gain: f32,
-        /// The phase the wave starts at. `curr_phase` should be initialized to
-        /// this value.
+        /// Initial phase; set `curr_phase` to the same value.
         init_phase: f64,
-        /// The running phase, advanced every rendered sample.
+        /// Running phase, advanced per sample.
         curr_phase: f64,
     },
-    /// Forwards `stream` only while this node's sample counter is within
-    /// `[start_time, end_time)` (times in seconds, relative to this node's first
-    /// rendered sample). Outside that window it outputs silence.
+    /// Passes child through during `[start_time, end_time)` seconds.
     ClipBox {
         stream: RegisteredStream,
         start_time: f64,
         end_time: f64,
-        /// Reserved for future "offset into child" semantics. Currently unused.
+        /// Reserved, unused.
         offset_time: f64,
         current_sample: u64,
     },
-    /// Delays `stream` by `offset_time` seconds, outputting silence first.
+    /// Delays child by `offset_time` seconds.
     Offset {
         stream: RegisteredStream,
         offset_time: f64,
         current_sample: u64,
     },
-    /// Mixes the outputs of its child streams.
-    Sum { streams: Vec<RegisteredStream> },
-    /// Renders `stream` and then applies `effects` to the resulting frame.
+    /// Mixes child streams.
+    Sum {
+        streams: Vec<RegisteredStream>,
+    },
+    /// Renders child, then applies `effects`.
     LayeredEffect {
         stream: RegisteredStream,
         effects: Vec<StreamEffect>,
     },
 }
 
-/// A boxed, `Send` effect closure.
 pub type BoxedEffectProcess = Box<dyn FnMut(&mut [f32], &PlaybackConstants) + Send>;
 
-/// A per-frame effect applied to a rendered frame.
+/// Per-frame effect.
 pub enum StreamEffect {
     StatelessEffect {
         process: fn(&mut [f32], &PlaybackConstants),
@@ -87,15 +75,11 @@ impl StreamEffect {
 }
 
 impl RenderGraph {
-    /// Converts seconds to a sample count.
     fn time_to_sample(&self, time: f64) -> u64 {
         (time * f64::from(self.playback_constants.sample_rate)) as u64
     }
 
-    /// Recursively renders `stream` into `frame`.
-    ///
-    /// `scratch` is a caller-provided pool of temporary per-channel buffers, one
-    /// entry per recursion level, so no allocation happens while rendering.
+    /// Recursively renders `stream` into `frame` using `scratch` per depth.
     fn audio_stream_forward(
         &mut self,
         stream: &RegisteredStream,
@@ -109,7 +93,6 @@ impl RenderGraph {
         }
 
         let Some(mut audio_stream) = self.take_audio_stream(stream) else {
-            // Missing or stale reference: render silence without mutating the slot.
             frame.fill(0.0);
             return;
         };
@@ -169,8 +152,6 @@ impl RenderGraph {
                         }
                     }
                 }
-                // If no scratch is left (max depth reached), keep this node's
-                // state and leave the frame silent instead of dropping it.
             }
             AudioStream::LayeredEffect {
                 stream: inner_stream,
@@ -186,8 +167,7 @@ impl RenderGraph {
         self.return_audio_stream(stream, audio_stream);
     }
 
-    /// Renders one frame (a single sample across all channels) from the current
-    /// playback source.
+    /// Renders one frame from the playback source.
     pub fn forward(&mut self, frame: &mut [f32], scratch: &mut [Vec<f32>]) {
         let Some(source) = self.playback_source else {
             frame.fill(0.0);
@@ -247,7 +227,6 @@ mod tests {
     #[test]
     fn stale_handle_renders_silence_without_polluting_the_slot() {
         let mut graph = test_graph();
-        // Point playback at a generation that does not exist.
         graph.playback_source = Some(RegisteredStream(0, 999));
 
         let mut scratch = vec![vec![0.0; 2]; 9];
@@ -255,7 +234,6 @@ mod tests {
         graph.forward(&mut frame, &mut scratch);
 
         assert_eq!(frame, [0.0, 0.0]);
-        // The slot must still contain its original stream.
         assert!(graph.registered_streams[0].is_some());
     }
 }
