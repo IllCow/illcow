@@ -4,5 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-cpal = "0.18.2"
+# `realtime` enables cpal's best-effort audio-thread priority boost.
+cpal = { version = "0.18.2", features = ["realtime"] }
 rtrb = "0.4.1"
