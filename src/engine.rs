@@ -6,7 +6,7 @@ use cpal::Stream;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rtrb::Consumer;
 
-use crate::audio_streams::{AudioStream, RegisteredStream};
+use crate::audio_streams::{AudioStream, RegisteredStream, StreamMutation};
 use crate::graph_handler::{ControlGraph, GraphReceiver, RenderGraph, create_thread_graphs};
 
 // Upper bound on `max_recursion_depth`.
@@ -71,6 +71,19 @@ impl Engine {
         self.graph.remove_stream(stream)
     }
 
+    pub fn mutate_stream(
+        &mut self,
+        stream: RegisteredStream,
+        mutation: StreamMutation,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.graph.mutate_stream(stream, mutation)
+    }
+
+    /// Seeks playback to `time` seconds.
+    pub fn seek_playback(&mut self, time: f64) -> Result<(), Box<dyn std::error::Error>> {
+        self.graph.seek_playback(time)
+    }
+
     pub fn set_playback_source(
         &mut self,
         source: RegisteredStream,
@@ -96,10 +109,11 @@ impl Engine {
             return Err(format!("max_recursion_depth must be <= {MAX_RECURSION_DEPTH}").into());
         }
 
+        let pending_seek = self.graph.pending_seek.take();
         let (controller, receiver, cleaner_thread, mut ret_rx) =
             create_thread_graphs(&mut self.graph, params);
 
-        let audio_thread = match start_audio_thread(receiver) {
+        let audio_thread = match start_audio_thread(receiver, pending_seek) {
             Ok(stream) => stream,
             Err(err) => {
                 // Restore control graph if the audio thread failed to start.
@@ -108,6 +122,7 @@ impl Engine {
                     self.graph.slot_generations = returned.slot_generations;
                     self.graph.playback_source = returned.playback_source;
                 }
+                self.graph.pending_seek = pending_seek;
 
                 drop(cleaner_thread);
 
@@ -159,7 +174,10 @@ impl Engine {
     }
 }
 
-fn start_audio_thread(mut receiver: GraphReceiver) -> Result<Stream, Box<dyn std::error::Error>> {
+fn start_audio_thread(
+    mut receiver: GraphReceiver,
+    pending_seek: Option<f64>,
+) -> Result<Stream, Box<dyn std::error::Error>> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -186,6 +204,9 @@ fn start_audio_thread(mut receiver: GraphReceiver) -> Result<Stream, Box<dyn std
             channels,
             sample_format,
         });
+        if let Some(time) = pending_seek {
+            graph.seek(time);
+        }
     }
 
     let stream = match sample_format {

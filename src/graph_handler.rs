@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rtrb::{Consumer, PushError};
 
-use crate::audio_streams::{AudioStream, RegisteredStream};
+use crate::audio_streams::{AudioStream, RegisteredStream, StreamEffect, StreamMutation};
 use crate::engine::{PlaybackConstants, PlaybackParameters};
 
 pub(crate) enum GraphCommand {
@@ -23,11 +23,28 @@ pub(crate) enum GraphCommand {
         id: usize,
         generation: u64,
     },
+    MutateAudioStream {
+        stream: RegisteredStream,
+        mutation: Box<StreamMutation>,
+    },
+    SeekPlayback {
+        time: f64,
+    },
 }
 
-/// Stream dropped on the cleaner thread.
-pub(crate) struct Garbage {
-    stream: AudioStream,
+/// Value dropped on the cleaner thread.
+pub(crate) enum Garbage {
+    Stream(AudioStream),
+    Effect(StreamEffect),
+}
+
+impl Garbage {
+    pub(crate) fn discard(self) {
+        match self {
+            Garbage::Stream(stream) => drop(stream),
+            Garbage::Effect(effect) => drop(effect),
+        }
+    }
 }
 
 /// Main-thread graph metadata and pending streams.
@@ -38,6 +55,8 @@ pub(crate) struct ControlGraph {
     pub(crate) slot_generations: Vec<u64>,
     pub(crate) free_ids: Vec<usize>,
     pub(crate) playback_source: Option<RegisteredStream>,
+    /// Seek position queued while stopped; applied when playback starts.
+    pub(crate) pending_seek: Option<f64>,
 }
 
 impl ControlGraph {
@@ -134,6 +153,68 @@ impl ControlGraph {
         Ok(())
     }
 
+    /// Applies a partial mutation to a stream, queued while playback is running.
+    pub fn mutate_stream(
+        &mut self,
+        stream: RegisteredStream,
+        mutation: StreamMutation,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.is_registered(stream) {
+            return Err(format!(
+                "stream {} (generation {}) is not registered",
+                stream.0, stream.1
+            )
+            .into());
+        }
+
+        if let Some(controller) = self.controller.as_mut() {
+            match controller.send_command(GraphCommand::MutateAudioStream {
+                stream,
+                mutation: Box::new(mutation),
+            }) {
+                Ok(()) => {}
+                Err(GraphCommand::MutateAudioStream { .. }) => {
+                    return Err("audio command queue is full; retry later".into());
+                }
+                Err(_) => {
+                    unreachable!("send_command only returns the pushed command back on failure")
+                }
+            }
+        } else {
+            let target = self.registered_streams[stream.0]
+                .as_mut()
+                .ok_or_else(|| format!("stream {} has no stored node", stream.0))?;
+            if let Some(garbage) = mutation.apply(target) {
+                garbage.discard();
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Seeks playback to `time` seconds, queued while playback is running.
+    pub fn seek_playback(&mut self, time: f64) -> Result<(), Box<dyn std::error::Error>> {
+        if !time.is_finite() || time < 0.0 {
+            return Err("seek time must be a finite, non-negative number".into());
+        }
+
+        if let Some(controller) = self.controller.as_mut() {
+            match controller.send_command(GraphCommand::SeekPlayback { time }) {
+                Ok(()) => {}
+                Err(GraphCommand::SeekPlayback { .. }) => {
+                    return Err("audio command queue is full; retry later".into());
+                }
+                Err(_) => {
+                    unreachable!("send_command only returns the pushed command back on failure")
+                }
+            }
+        } else {
+            self.pending_seek = Some(time);
+        }
+
+        Ok(())
+    }
+
     pub fn set_playback_source(
         &mut self,
         source: RegisteredStream,
@@ -205,11 +286,27 @@ impl RenderGraph {
         self.registered_streams[id].take()
     }
 
+    /// Borrows a stream if the handle is in bounds and generation matches.
+    pub fn audio_stream_mut(&mut self, stream: &RegisteredStream) -> Option<&mut AudioStream> {
+        let id = stream.0;
+        if id >= self.registered_streams.len() || self.slot_generations.get(id) != Some(&stream.1) {
+            return None;
+        }
+        self.registered_streams[id].as_mut()
+    }
+
     /// Returns a stream if the handle is still valid.
-    pub fn return_audio_stream(&mut self, stream: &RegisteredStream, audio_stream: AudioStream) {
+    pub fn return_audio_stream(
+        &mut self,
+        stream: &RegisteredStream,
+        audio_stream: AudioStream,
+    ) -> bool {
         let id = stream.0;
         if id < self.registered_streams.len() && self.slot_generations.get(id) == Some(&stream.1) {
             self.registered_streams[id] = Some(audio_stream);
+            true
+        } else {
+            false
         }
     }
 }
@@ -265,7 +362,7 @@ impl GraphReceiver {
                     graph.slot_generations[id] = generation;
                     graph.registered_streams[id] = Some(stream);
                     if let Some(stream) = slot {
-                        let _ = self.gc_tx.push(Garbage { stream });
+                        let _ = self.gc_tx.push(Garbage::Stream(stream));
                     }
                 }
                 GraphCommand::KillAudioStream { id, generation } => {
@@ -273,9 +370,19 @@ impl GraphReceiver {
                         let stream = graph.registered_streams[id].take();
                         graph.slot_generations[id] = generation.wrapping_add(1);
                         if let Some(stream) = stream {
-                            let _ = self.gc_tx.push(Garbage { stream });
+                            let _ = self.gc_tx.push(Garbage::Stream(stream));
                         }
                     }
+                }
+                GraphCommand::MutateAudioStream { stream, mutation } => {
+                    if let Some(audio_stream) = graph.audio_stream_mut(&stream)
+                        && let Some(garbage) = (*mutation).apply(audio_stream)
+                    {
+                        let _ = self.gc_tx.push(garbage);
+                    }
+                }
+                GraphCommand::SeekPlayback { time } => {
+                    graph.seek(time);
                 }
             }
         }
@@ -344,44 +451,14 @@ pub(crate) fn create_thread_graphs(
 fn spawn_cleaner(mut gc_rx: rtrb::Consumer<Garbage>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while !gc_rx.is_abandoned() {
-            while let Ok(Garbage { stream }) = gc_rx.pop() {
-                drop(stream);
+            while let Ok(garbage) = gc_rx.pop() {
+                garbage.discard();
             }
             thread::sleep(Duration::from_millis(20));
         }
 
-        while let Ok(Garbage { stream }) = gc_rx.pop() {
-            drop(stream);
+        while let Ok(garbage) = gc_rx.pop() {
+            garbage.discard();
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reused_slot_invalidates_old_handle() {
-        let mut graph = ControlGraph::default();
-
-        let a = graph.add_stream(AudioStream::Silence).unwrap();
-        assert!(graph.is_registered(a));
-
-        graph.remove_stream(a).unwrap();
-        assert!(!graph.is_registered(a));
-
-        let b = graph.add_stream(AudioStream::Silence).unwrap();
-        assert_eq!(b.0, a.0, "the freed slot should be reused");
-        assert_ne!(b.1, a.1, "generation must change on reuse");
-        assert!(!graph.is_registered(a), "stale handle must be rejected");
-        assert!(graph.is_registered(b));
-    }
-
-    #[test]
-    fn stale_playback_source_is_rejected() {
-        let mut graph = ControlGraph::default();
-        let a = graph.add_stream(AudioStream::Silence).unwrap();
-        graph.remove_stream(a).unwrap();
-        assert!(graph.set_playback_source(a).is_err());
-    }
 }

@@ -18,6 +18,10 @@ engine.stop_playback()?;
   `max_recursion_depth` exceeds the internal cap (`256`).
 * `stop_playback` moves the streams back from the audio thread into the control
   graph, so they are preserved across stop/start cycles.
+* `seek_playback(time) -> Result<(), _>` repositions playback to `time` seconds.
+  While playing it is queued for the audio thread; while stopped it is stored
+  and applied when playback next starts. Negative, non-finite, or queue-full
+  seeks return an error.
 * `is_playing() -> bool` reports the current state.
 
 ### Stream management
@@ -41,10 +45,25 @@ engine.remove_stream(a)?;
   what is rendered; returns the previous source.
 * `clear_playback_source() -> Result<Option<RegisteredStream>, _>` removes the
   current playback source.
+* `mutate_stream(stream, mutation) -> Result<(), _>` applies a `StreamMutation`
+  to a registered stream. It takes effect immediately while stopped and is
+  queued for the audio thread while playing.
 
 All of these return `Result` because, while playback is running, they are
 translated into commands on a bounded queue that can (rarely) be full. A failed
 command leaves the graph untouched.
+
+### Stream mutations
+
+`StreamMutation` exposes partial updates for each node variant. Fields left as
+`None` keep their current value. Applying a variant to a different node type is
+a no-op. `StreamMutation::Silence` replaces the whole node with
+`AudioStream::Silence`.
+
+`Sum::streams` and `LayeredEffect::effects` use `ListMutation`, constructed with
+`ListMutation::push`, `insert`, `replace`, or `remove`. Out-of-range indices are
+no-ops. Removed/replaced effects and nodes are sent to the cleaner thread rather
+than dropped on the audio thread.
 
 ## PlaybackParameters
 
